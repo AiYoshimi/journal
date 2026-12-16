@@ -43,6 +43,7 @@
   /* Transcript */
   #sessionMeta { padding: 8px 14px; color: var(--muted); font-size: 13px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
   #sessionMeta .grow { flex: 1 1 100%; }
+  #sessionTitle { white-space: pre-line; }
   #sessionMeta button { padding: 6px 10px; font-size: 13px; }
   #lessonBar { padding: 6px 14px 10px; border-bottom: 1px solid var(--line); }
   #lessonBar .hint { display: block; margin-bottom: 4px; }
@@ -108,7 +109,7 @@
       <button id="newRec">＋新規録音</button>
       <button id="lessonBtn" hidden>🎧 音声解説を作成</button>
       <button id="toggleDel">削除語を隠す</button>
-      <button id="retryUpload" hidden>Dropboxへ再保存</button>
+      <button id="retryUpload" hidden>🔄 続きから解析</button>
       <button id="downloadBtn">保存</button>
     </div>
     <div id="lessonBar" hidden>
@@ -256,6 +257,12 @@ async function dbxUpload(path, blob) {
   if (!r.ok) throw new Error(`Dropbox upload: ${r.status} ${await r.text()}`);
   return r.json();
 }
+async function dbxDownloadBlob(path) {
+  const r = await fetch("https://content.dropboxapi.com/2/files/download", {
+    method: "POST", headers: { Authorization: "Bearer " + (await dbxToken()), "Dropbox-API-Arg": dbxArg({ path }) } });
+  if (!r.ok) throw new Error(`Dropbox download: ${r.status}`);
+  return r.blob();
+}
 async function dbxDownloadText(path) {
   const r = await fetch("https://content.dropboxapi.com/2/files/download", {
     method: "POST", headers: { Authorization: "Bearer " + (await dbxToken()), "Dropbox-API-Arg": dbxArg({ path }) } });
@@ -328,23 +335,57 @@ async function onRecordingDone() {
   const id = now.getFullYear() + "-" + String(now.getMonth() + 1).padStart(2, "0") + "-" + String(now.getDate()).padStart(2, "0")
     + "_" + String(now.getHours()).padStart(2, "0") + String(now.getMinutes()).padStart(2, "0") + String(now.getSeconds()).padStart(2, "0");
   const session = { id, createdAt: now.toISOString(), duration: elapsedBefore, audioFile: `audio.${ext}`, segments: [] };
-  openSession(session, URL.createObjectURL(blob));
   session._blob = blob;
+  openSession(session, URL.createObjectURL(blob));
+  // Save the raw recording first, so it survives a weak connection during analysis.
+  if (LS.get("dbxRefresh")) {
+    try {
+      setMeta("⓪ 録音を Dropbox に保存中…");
+      const dir = `${ROOT}/${session.id}`;
+      await dbxUpload(`${dir}/${session.audioFile}`, blob);
+      session._audioSaved = true;
+      await dbxUpload(`${dir}/session.json`, new Blob([sessionJson(session)], { type: "application/json" }));
+    } catch (e) { console.error(e); }
+  }
+  await processSession(session);
+}
+
+/* Runs whatever is still missing: transcription → correction → save → audio lesson. */
+let processing = false;
+async function processSession(session) {
+  if (processing) return;
+  processing = true;
+  $("retryUpload").hidden = true;
+  renderSegments();
   try {
-    setMeta("① 文字起こし中…");
-    session.segments = await transcribe(blob, ext);
-    renderSegments();
-    setMeta("② ネイティブ表現に添削中…");
-    await correctAll(session);
-    renderSegments();
+    if (!session.segments.length) {
+      let blob = session._blob;
+      if (!blob) {
+        setMeta("① Dropbox から録音を読み込み中…");
+        blob = await dbxDownloadBlob(`${ROOT}/${session.id}/${session.audioFile}`);
+      }
+      setMeta("① 文字起こし中…");
+      session.segments = await transcribe(blob, session.audioFile.split(".").pop());
+      renderSegments();
+    }
+    if (session.segments.some((g) => g.corrected == null)) {
+      setMeta("② ネイティブ表現に添削中…");
+      await correctAll(session);
+      renderSegments();
+    }
     await saveToDropbox(session);
-    await makeLesson(session);
+    if (!session.lesson && session === current) await makeLesson(session);
   } catch (e) {
     console.error(e);
-    setMeta("エラー: " + e.message);
+    setMeta("エラー: " + e.message + "\n電波の良い所で「🔄 続きから解析」を押してください");
     $("retryUpload").hidden = false;
+  } finally {
+    processing = false;
+    renderSegments();
   }
 }
+const prettyId = (id) => id.replace("_", " ").replace(/(\d{2})(\d{2})(\d{2})$/, "$1:$2:$3");
+const needsProcessing = (s) => !s.segments.length || s.segments.some((g) => g.corrected == null);
 
 /* ---------------- transcription (OpenAI Whisper) ---------------- */
 const WHISPER_LIMIT = 24 * 1024 * 1024;
@@ -454,21 +495,16 @@ function toMarkdown(s) {
 }
 const sessionJson = (s) => JSON.stringify({ id: s.id, createdAt: s.createdAt, duration: s.duration, audioFile: s.audioFile, segments: s.segments, lesson: s.lesson }, null, 2);
 async function saveToDropbox(s) {
-  if (!LS.get("dbxRefresh")) { setMeta("完了（Dropbox 未接続のため未保存。「保存」でダウンロード可）"); $("retryUpload").hidden = false; return; }
+  if (!LS.get("dbxRefresh")) { setMeta("完了（Dropbox 未接続のため未保存。「保存」でダウンロード可）"); return; }
   setMeta("③ Dropbox に保存中…");
   const dir = `${ROOT}/${s.id}`;
-  if (s._blob) await dbxUpload(`${dir}/${s.audioFile}`, s._blob);
+  if (s._blob && !s._audioSaved) { await dbxUpload(`${dir}/${s.audioFile}`, s._blob); s._audioSaved = true; }
   await dbxUpload(`${dir}/session.json`, new Blob([sessionJson(s)], { type: "application/json" }));
   await dbxUpload(`${dir}/transcript.md`, new Blob([toMarkdown(s)], { type: "text/markdown" }));
   $("retryUpload").hidden = true;
   setMeta(`完了 ✅ Dropbox${dir} に保存しました`);
 }
-$("retryUpload").onclick = async () => {
-  try {
-    if (current.segments.length && current.segments.some((g) => g.corrected == null)) { setMeta("② 添削を再試行中…"); await correctAll(current); renderSegments(); }
-    await saveToDropbox(current);
-  } catch (e) { setMeta("エラー: " + e.message); }
-};
+$("retryUpload").onclick = () => processSession(current);
 $("downloadBtn").onclick = () => {
   const dl = (blob, name) => { const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = name; a.click(); };
   dl(new Blob([toMarkdown(current)], { type: "text/markdown" }), `${current.id}.md`);
@@ -609,10 +645,25 @@ async function loadArchive() {
 }
 async function openArchived(dir) {
   try {
-    const s = JSON.parse(await dbxDownloadText(`${dir}/session.json`));
+    let s;
+    try {
+      s = JSON.parse(await dbxDownloadText(`${dir}/session.json`));
+    } catch {
+      // Only the recording reached Dropbox: rebuild the session from the folder.
+      const { entries } = await dbxRpc("files/list_folder", { path: dir });
+      const a = entries.find((e) => e[".tag"] === "file" && /^audio\.(m4a|mp4|webm|wav|mp3)$/i.test(e.name))
+        || entries.find((e) => e[".tag"] === "file" && /\.(m4a|mp4|webm|wav|mp3)$/i.test(e.name) && e.name !== "lesson.mp3");
+      if (!a) throw new Error("このフォルダに録音ファイルがありません");
+      s = { id: dir.split("/").pop(), createdAt: null, duration: 0, audioFile: a.name, segments: [] };
+    }
+    s.segments ||= [];
+    s._audioSaved = true;
     const { link } = await dbxRpc("files/get_temporary_link", { path: `${dir}/${s.audioFile}` });
     openSession(s, link);
-    setMeta(`${s.id.replace("_", " ")} · ${fmt(s.duration)}`);
+    setMeta(needsProcessing(s)
+      ? `${prettyId(s.id)} · 未解析です。「🔄 続きから解析」を押してください`
+      : `${prettyId(s.id)} · ${fmt(s.duration)}`);
+    $("retryUpload").hidden = !needsProcessing(s);
     if (s.lesson?.file) {
       const r = await dbxRpc("files/get_temporary_link", { path: `${dir}/${s.lesson.file}` });
       showLesson(r.link);
@@ -653,7 +704,10 @@ function diffWords(a, b) {
 }
 function renderSegments() {
   const box = $("segs");
-  if (!current.segments.length) { box.innerHTML = `<p class="hint" style="padding:14px">解析中…</p>`; return; }
+  if (!current.segments.length) {
+    box.innerHTML = `<p class="hint" style="padding:14px">${processing ? "解析中…" : "まだ解析されていません。上の「🔄 続きから解析」を押すと、Dropbox の録音から文字起こし・添削・音声解説を作ります。"}</p>`;
+    updateLessonBtn(); return;
+  }
   box.innerHTML = current.segments.map((g, i) => {
     let corr;
     if (g.corrected == null) corr = `<span class="same">…</span>`;
@@ -687,6 +741,7 @@ $("toggleDel").onclick = () => {
 };
 let seeking = false;
 const dur = () => (isFinite(audio.duration) ? audio.duration : current?.duration || 0);
+audio.addEventListener("loadedmetadata", () => { if (current && !current.duration && isFinite(audio.duration)) current.duration = audio.duration; });
 $("seek").oninput = () => { seeking = true; $("ptime").textContent = `${fmt(($("seek").value / 1000) * dur())} / ${fmt(dur())}`; };
 $("seek").onchange = () => { audio.currentTime = ($("seek").value / 1000) * dur(); seeking = false; };
 audio.ontimeupdate = () => {
