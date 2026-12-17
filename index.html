@@ -113,7 +113,7 @@
       <button id="downloadBtn">保存</button>
     </div>
     <div id="lessonBar" hidden>
-      <span class="hint">🎧 音声解説（重要な表現 最大10個）</span>
+      <span class="hint">🎧 音声解説（重要な表現 最大15個）</span>
       <audio id="lessonAudio" controls playsinline preload="metadata"></audio>
     </div>
     <div class="colhead"><span>Transcript</span><span>Native version</span></div>
@@ -514,7 +514,7 @@ $("downloadBtn").onclick = () => {
 
 /* ---------------- audio lesson (Claude script + OpenAI TTS) ---------------- */
 const LESSON_SYSTEM = `You are an English teacher for a Japanese adult learner. You receive segments of the learner's spoken English monologue, each with a native-speaker correction.
-Pick the most useful corrections for the learner to remember (maximum 10, most important first). Prefer recurring mistakes, natural phrasing and collocations that the learner can reuse; skip trivial ones such as removed filler words or punctuation.
+Pick the most useful corrections for the learner to remember (maximum 15, most important first). Prefer recurring mistakes, natural phrasing and collocations that the learner can reuse; skip trivial ones such as removed filler words or punctuation.
 For each item:
 - "original": the learner's phrase, trimmed to the relevant short sentence (max ~15 words).
 - "corrected": the natural native version of that same short sentence.
@@ -547,14 +547,69 @@ async function lessonItems(session) {
   });
   if (res.stop_reason === "refusal") throw new Error("解説の作成が拒否されました");
   const text = res.content.filter((b) => b.type === "text").map((b) => b.text).join("");
-  return JSON.parse(text).items.slice(0, 10);
+  return JSON.parse(text).items.slice(0, 15);
 }
+// Each part: text to speak + seconds of silence after it (the learner repeats during the silence).
 function lessonScripts(items) {
-  const parts = [`英語日記の振り返りです。今日は、覚えておきたい表現を${items.length}個、紹介します。`];
-  items.forEach((it, i) => parts.push(
-    `${i + 1}つ目。${it.point}。\nあなたは、こう言いました。\n${it.original}\nネイティブなら、こう言います。\n${it.corrected}\n${it.explanation}\nもう一度、聞いてみましょう。\n${it.corrected}`));
-  parts.push("以上です。今日の表現を、次に話すときにぜひ使ってみてください。お疲れさまでした。");
+  const parts = [{ text: `英語日記の振り返りです。今日は、覚えておきたい表現を${items.length}個、紹介します。最後の例文のあとに少し間があるので、声に出してリピートしてみてください。`, pause: 1.5 }];
+  items.forEach((it, i) => {
+    const words = it.corrected.trim().split(/\s+/).length;
+    parts.push({
+      text: `${i + 1}つ目。${it.point}。\nあなたは、こう言いました。\n${it.original}\nネイティブなら、こう言います。\n${it.corrected}\n${it.explanation}\nでは、リピートしてみましょう。\n${it.corrected}`,
+      pause: Math.min(12, Math.max(4, 2 + words * 0.6)),  // time to say it back
+    });
+  });
+  parts.push({ text: "以上です。今日の表現を、次に話すときにぜひ使ってみてください。お疲れさまでした。", pause: 0 });
   return parts;
+}
+
+/* ---- MP3 joining with real silence ----
+   Parses MP3 frames, drops ID3 tags and Xing/Info header frames (so players see the true length),
+   and makes silent frames with the same format as the TTS audio. */
+const MP3_BR = { 1: [0,32,40,48,56,64,80,96,112,128,160,192,224,256,320], 2: [0,8,16,24,32,40,48,56,64,80,96,112,128,144,160] };
+const MP3_SR = { 3: [44100,48000,32000], 2: [22050,24000,16000], 0: [11025,12000,8000] };
+function mp3Header(b, i) {
+  if (b[i] !== 0xff || (b[i + 1] & 0xe0) !== 0xe0) return null;
+  const ver = (b[i + 1] >> 3) & 3, layer = (b[i + 1] >> 1) & 3, bri = b[i + 2] >> 4, sri = (b[i + 2] >> 2) & 3, pad = (b[i + 2] >> 1) & 1;
+  if (ver === 1 || layer !== 1 || bri === 0 || bri === 15 || sri === 3) return null;
+  const br = MP3_BR[ver === 3 ? 1 : 2][bri], sr = MP3_SR[ver][sri];
+  const len = Math.floor(((ver === 3 ? 144000 : 72000) * br) / sr) + pad;
+  return { len, sr, samples: ver === 3 ? 1152 : 576 };
+}
+function mp3Frames(buf) {
+  const b = new Uint8Array(buf), frames = [];
+  let i = 0;
+  if (b[0] === 0x49 && b[1] === 0x44 && b[2] === 0x33)  // "ID3"
+    i = 10 + ((b[6] << 21) | (b[7] << 14) | (b[8] << 7) | b[9]) + (b[5] & 0x10 ? 10 : 0);
+  while (i + 4 <= b.length) {
+    const h = mp3Header(b, i);
+    if (!h || i + h.len > b.length) { i++; continue; }
+    const f = b.subarray(i, i + h.len);
+    const tag = String.fromCharCode(...f.subarray(4, Math.min(f.length, 48)));
+    if (!frames.length && /Xing|Info/.test(tag)) { i += h.len; continue; }
+    frames.push(f); i += h.len;
+  }
+  return frames;
+}
+function mp3Silence(sample, seconds) {
+  const hdr = mp3Header(sample, 0);
+  const h = sample.slice(0, 4);
+  h[1] |= 1;      // no CRC
+  h[2] &= ~2;     // no padding
+  const len = mp3Header(h, 0).len;
+  const frame = new Uint8Array(len); frame.set(h);  // zero side info = silent frame
+  const n = Math.ceil((seconds * hdr.sr) / hdr.samples);
+  return Array.from({ length: n }, () => frame);
+}
+function joinMp3(bufs, pauses) {
+  const out = [];
+  bufs.forEach((buf, k) => {
+    const frames = mp3Frames(buf);
+    if (!frames.length) { out.push(new Uint8Array(buf)); return; }  // unknown format: plain join
+    out.push(...frames);
+    if (pauses[k] > 0) out.push(...mp3Silence(frames[0], pauses[k]));
+  });
+  return new Blob(out, { type: "audio/mpeg" });
 }
 async function tts(text) {
   const key = LS.get("openaiKey");
@@ -580,12 +635,12 @@ async function makeLesson(session) {
     const worker = async () => {
       while (next < scripts.length) {
         const i = next++;
-        bufs[i] = await tts(scripts[i]);
+        bufs[i] = await tts(scripts[i].text);
         setMeta(`⑤ 音声を生成中… (${++done}/${scripts.length})`);
       }
     };
     await Promise.all([worker(), worker(), worker()]);
-    const blob = new Blob(bufs, { type: "audio/mpeg" });  // MP3 frames concatenate cleanly
+    const blob = joinMp3(bufs, scripts.map((x) => x.pause));
     if (session !== current) return;
     session._lessonBlob = blob;
     session.lesson = { file: "lesson.mp3", items, createdAt: new Date().toISOString() };
@@ -615,11 +670,11 @@ function showLesson(url) {
 function updateLessonBtn() {
   const b = $("lessonBtn");
   const ready = current && current.segments.length && current.segments.every((g) => g.corrected != null);
-  b.hidden = !ready || !$("lessonBar").hidden;
+  b.hidden = !ready || processing;
   b.disabled = lessonBusy;
-  b.textContent = lessonBusy ? "🎧 作成中…" : "🎧 音声解説を作成";
+  b.textContent = lessonBusy ? "🎧 作成中…" : current?.lesson ? "🔁 解説を作り直す" : "🎧 音声解説を作成";
 }
-$("lessonBtn").onclick = () => makeLesson(current);
+$("lessonBtn").onclick = () => { if (!current.lesson || confirm("音声解説を新しく作り直しますか？（約20〜30円かかります）")) makeLesson(current); };
 $("lessonAudio").addEventListener("play", () => audio.pause());
 
 /* ---------------- archive ---------------- */
