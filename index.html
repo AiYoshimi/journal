@@ -527,6 +527,7 @@ const LESSON_SCHEMA = {
     required: ["original", "corrected", "point", "explanation"],
     properties: { original: { type: "string" }, corrected: { type: "string" }, point: { type: "string" }, explanation: { type: "string" } } } } },
 };
+const TTS_INSTRUCTIONS_EN = "Read this single English sentence once, clearly and a little slowly, with natural American native pronunciation and intonation, like a teacher giving a model sentence for the student to repeat.";
 const TTS_INSTRUCTIONS = "落ち着いた優しい英語の先生として、日本語はゆっくり聞き取りやすく話してください。英語の例文はアメリカ英語のネイティブの自然な発音とイントネーションで、少しゆっくりはっきり読んでください。文と文の間は少し間をあけてください。";
 
 async function lessonItems(session) {
@@ -555,7 +556,13 @@ function lessonScripts(items) {
   items.forEach((it, i) => {
     const words = it.corrected.trim().split(/\s+/).length;
     parts.push({
-      text: `${i + 1}つ目。${it.point}。\nあなたは、こう言いました。\n${it.original}\nネイティブなら、こう言います。\n${it.corrected}\n${it.explanation}\nでは、リピートしてみましょう。\n${it.corrected}`,
+      text: `${i + 1}つ目。${it.point}。\nあなたは、こう言いました。\n${it.original}\nネイティブなら、こう言います。\n${it.corrected}\n${it.explanation}\nでは、リピートしてみましょう。`,
+      pause: 0.7,
+    });
+    // The model sentence is its own short English-only request: TTS sometimes drops the last
+    // sentence of a long mixed-language input, which left only silence before the repeat gap.
+    parts.push({
+      text: it.corrected.trim(), en: true, minSec: Math.max(0.6, words * 0.18),
       pause: Math.min(12, Math.max(4, 2 + words * 0.6)),  // time to say it back
     });
   });
@@ -611,15 +618,32 @@ function joinMp3(bufs, pauses) {
   });
   return new Blob(out, { type: "audio/mpeg" });
 }
-async function tts(text) {
+async function tts(text, en = false) {
   const key = LS.get("openaiKey");
   if (!key) throw new Error("OpenAI API key が未設定です");
   const call = (body) => fetch("https://api.openai.com/v1/audio/speech", {
     method: "POST", headers: { Authorization: "Bearer " + key, "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  let r = await call({ model: "gpt-4o-mini-tts", voice: "coral", input: text, instructions: TTS_INSTRUCTIONS, response_format: "mp3" });
+  let r = await call({ model: "gpt-4o-mini-tts", voice: "coral", input: text, instructions: en ? TTS_INSTRUCTIONS_EN : TTS_INSTRUCTIONS, response_format: "mp3" });
   if (r.status === 404 || r.status === 400) r = await call({ model: "tts-1", voice: "nova", input: text, response_format: "mp3" });
   if (!r.ok) throw new Error("音声生成失敗: " + r.status + " " + (await r.text()));
   return r.arrayBuffer();
+}
+// Retries when the returned audio is clearly too short to contain the sentence.
+function mp3Seconds(buf) {
+  const f = mp3Frames(buf);
+  if (!f.length) return null;
+  const h = mp3Header(f[0], 0);
+  return (f.length * h.samples) / h.sr;
+}
+async function ttsChecked(part) {
+  let buf;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    buf = await tts(part.text, part.en);
+    const sec = mp3Seconds(buf);
+    if (sec == null || !part.minSec || sec >= part.minSec) return buf;
+    console.warn("TTS audio too short, retrying:", part.text, sec);
+  }
+  return buf;
 }
 let lessonBusy = false;
 async function makeLesson(session) {
@@ -635,7 +659,7 @@ async function makeLesson(session) {
     const worker = async () => {
       while (next < scripts.length) {
         const i = next++;
-        bufs[i] = await tts(scripts[i].text);
+        bufs[i] = await ttsChecked(scripts[i]);
         setMeta(`⑤ 音声を生成中… (${++done}/${scripts.length})`);
       }
     };
