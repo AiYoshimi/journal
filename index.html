@@ -48,6 +48,20 @@
   #lessonBar { padding: 6px 14px 10px; border-bottom: 1px solid var(--line); }
   #lessonBar .hint { display: block; margin-bottom: 4px; }
   #lessonAudio { width: 100%; height: 40px; }
+  #lessonToggle { width: 100%; margin-top: 8px; }
+  #lessonList { display: none; flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch;
+    padding: 10px 14px calc(20px + env(safe-area-inset-bottom)); }
+  .show-lesson #lessonList { display: block; }
+  .show-lesson .colhead, .show-lesson #segs, .show-lesson #player, .show-lesson #toggleDel { display: none; }
+  .card { padding: 12px; border: 1px solid var(--line); border-radius: 10px; margin-bottom: 10px; background: var(--panel); }
+  .card.current { background: var(--hl); border-color: var(--accent); }
+  .card.seekable { cursor: pointer; }
+  .card h3 { margin: 0 0 8px; font-size: 14px; color: var(--accent); }
+  .card p { margin: 6px 0 0; }
+  .card .was { color: var(--muted); }
+  .card .now { font-size: 17px; font-weight: 600; line-height: 1.45; }
+  .card .why { font-size: 13.5px; }
+  .card .tag { display: inline-block; font-size: 11px; font-weight: 400; color: var(--muted); margin-right: 6px; }
   .colhead { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; padding: 6px 10px; font-size: 12px;
     color: var(--muted); border-bottom: 1px solid var(--line); text-transform: uppercase; letter-spacing: .05em; }
   #segs { flex: 1; overflow-y: auto; -webkit-overflow-scrolling: touch; padding: 4px 6px 20px; }
@@ -115,7 +129,9 @@
     <div id="lessonBar" hidden>
       <span class="hint">🎧 音声解説（重要な表現 最大15個）</span>
       <audio id="lessonAudio" controls playsinline preload="metadata"></audio>
+      <button id="lessonToggle">📖 表現を文字で見る</button>
     </div>
+    <div id="lessonList"></div>
     <div class="colhead"><span>Transcript</span><span>Native version</span></div>
     <div id="segs"></div>
     <div id="player">
@@ -645,6 +661,24 @@ async function ttsChecked(part) {
   }
   return buf;
 }
+// Start time of each expression in lesson.mp3. Every expression ends with a "repeat" gap of 4 s or more,
+// written by mp3Silence() as frames whose body is all zeros, so the gaps can be found exactly.
+// Older lessons have no such gaps: returns null, and the list is shown without following the audio.
+function lessonStarts(buf, count) {
+  const frames = mp3Frames(buf);
+  if (!frames.length) return null;
+  const h = mp3Header(frames[0], 0), sec = h.samples / h.sr, gaps = [];
+  let run = 0;
+  frames.forEach((f, i) => {
+    if (f.subarray(4).every((v) => v === 0)) { run++; return; }
+    if (run * sec > 1) gaps.push({ len: run * sec, end: i * sec });
+    run = 0;
+  });
+  const long = gaps.filter((g) => g.len > 3.5);
+  if (long.length !== count) return null;
+  const intro = gaps[0].len > 3.5 ? 0 : gaps[0].end;
+  return [intro, ...long.slice(0, -1).map((g) => g.end)];
+}
 let lessonBusy = false;
 async function makeLesson(session) {
   if (lessonBusy) return;
@@ -667,7 +701,8 @@ async function makeLesson(session) {
     const blob = joinMp3(bufs, scripts.map((x) => x.pause));
     if (session !== current) return;
     session._lessonBlob = blob;
-    session.lesson = { file: "lesson.mp3", items, createdAt: new Date().toISOString() };
+    session.lesson = { file: "lesson.mp3", items, starts: lessonStarts(await blob.arrayBuffer(), items.length), createdAt: new Date().toISOString() };
+    if (session !== current) return;
     showLesson(URL.createObjectURL(blob));
     if (LS.get("dbxRefresh")) {
       setMeta("⑥ 音声解説を Dropbox に保存中…");
@@ -689,8 +724,58 @@ async function makeLesson(session) {
 function showLesson(url) {
   $("lessonAudio").src = url;
   $("lessonBar").hidden = false;
+  renderLesson();
   updateLessonBtn();
 }
+let lessonIdx = -1, lessonAutoOpen = true;
+function renderLesson() {
+  const l = current?.lesson;
+  lessonIdx = -1;
+  $("lessonList").innerHTML = (l?.items || []).map((it, i) => `<div class="card${l.starts ? " seekable" : ""}" data-i="${i}">
+    <h3>${i + 1}. ${esc(it.point)}</h3>
+    <p class="was"><span class="tag">自分</span>${esc(it.original)}</p>
+    <p class="now"><span class="tag">自然</span>${esc(it.corrected)}</p>
+    <p class="why">${esc(it.explanation)}</p></div>`).join("");
+}
+function toggleLessonList(on) {
+  $("sessionView").classList.toggle("show-lesson", on);
+  $("lessonToggle").textContent = on ? "✏️ 添削の画面に戻る" : "📖 表現を文字で見る";
+  if (on) { audio.pause(); loadLessonStarts(current); }
+}
+// Lessons made before the start times were saved: read them from the audio file once.
+async function loadLessonStarts(s) {
+  const l = s?.lesson;
+  if (!l?.items || l.starts !== undefined || !LS.get("dbxRefresh")) return;
+  l.starts = null;
+  try {
+    const blob = await dbxDownloadBlob(`${ROOT}/${s.id}/${l.file}`);
+    l.starts = lessonStarts(await blob.arrayBuffer(), l.items.length);
+    if (s === current && s.lesson === l && l.starts) { renderLesson(); followLesson(); }
+  } catch (e) { console.warn("lesson timing:", e); delete l.starts; }
+}
+function followLesson() {
+  const starts = current?.lesson?.starts;
+  if (!starts) return;
+  const t = $("lessonAudio").currentTime + 0.05;
+  const idx = starts.filter((x) => x <= t).length - 1;
+  if (idx === lessonIdx) return;
+  lessonIdx = idx;
+  document.querySelector(".card.current")?.classList.remove("current");
+  const card = document.querySelector(`.card[data-i="${idx}"]`);
+  if (card) { card.classList.add("current"); card.scrollIntoView({ block: "nearest", behavior: "smooth" }); }
+}
+$("lessonToggle").onclick = () => {
+  const on = !$("sessionView").classList.contains("show-lesson");
+  lessonAutoOpen = on;
+  toggleLessonList(on);
+};
+$("lessonList").addEventListener("click", (e) => {
+  const card = e.target.closest(".card"), starts = current?.lesson?.starts;
+  if (!card || !starts || String(getSelection())) return;
+  $("lessonAudio").currentTime = starts[+card.dataset.i];
+  $("lessonAudio").play();
+});
+$("lessonAudio").addEventListener("timeupdate", followLesson);
 function updateLessonBtn() {
   const b = $("lessonBtn");
   const ready = current && current.segments.length && current.segments.every((g) => g.corrected != null);
@@ -699,7 +784,7 @@ function updateLessonBtn() {
   b.textContent = lessonBusy ? "🎧 作成中…" : current?.lesson ? "🔁 解説を作り直す" : "🎧 音声解説を作成";
 }
 $("lessonBtn").onclick = () => { if (!current.lesson || confirm("音声解説を新しく作り直しますか？（約20〜30円かかります）")) makeLesson(current); };
-$("lessonAudio").addEventListener("play", () => audio.pause());
+$("lessonAudio").addEventListener("play", () => { audio.pause(); if (lessonAutoOpen) toggleLessonList(true); });
 
 /* ---------------- archive ---------------- */
 async function loadArchive() {
@@ -760,6 +845,7 @@ function openSession(s, audioUrl) {
   $("retryUpload").hidden = true;
   $("lessonBar").hidden = true;
   $("lessonAudio").pause(); $("lessonAudio").removeAttribute("src");
+  lessonAutoOpen = true; $("lessonList").innerHTML = ""; toggleLessonList(false);
   updateLessonBtn();
   renderSegments();
   show("sessionView");
